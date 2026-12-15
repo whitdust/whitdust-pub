@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>对话清理器 - 只保留用户与 AI 文字</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #f5f7fb;
+      color: #1f2937;
+    }
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 22px;
+      margin: 0 0 8px;
+    }
+    .desc {
+      color: #6b7280;
+      font-size: 14px;
+      line-height: 1.6;
+      margin-bottom: 18px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    button, .file-label {
+      border: 1px solid #d1d5db;
+      background: #fff;
+      color: #111827;
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button:hover, .file-label:hover {
+      background: #f9fafb;
+    }
+    button.primary {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #fff;
+    }
+    button.primary:hover {
+      background: #1d4ed8;
+    }
+    input[type="file"] {
+      display: none;
+    }
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      background: #fff;
+      font-size: 14px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle input {
+      width: 16px;
+      height: 16px;
+      accent-color: #2563eb;
+      cursor: pointer;
+    }
+    textarea {
+      width: 100%;
+      height: 180px;
+      resize: vertical;
+      padding: 12px;
+      border: 1px solid #d1d5db;
+      border-radius: 10px;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      background: #fff;
+      outline: none;
+    }
+    textarea:focus {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    #output {
+      margin-top: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .bubble {
+      border-radius: 12px;
+      padding: 14px 16px;
+      border: 1px solid #e5e7eb;
+      background: #fff;
+    }
+    .bubble.user {
+      border-left: 4px solid #10b981;
+    }
+    .bubble.ai {
+      border-left: 4px solid #2563eb;
+    }
+    .bubble.think {
+      border-left: 4px solid #9ca3af;
+      background: #f9fafb;
+    }
+    .label {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 8px;
+      color: #374151;
+    }
+    .bubble.think .label {
+      color: #6b7280;
+    }
+    .text {
+      font-size: 15px;
+      line-height: 1.7;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .bubble.think .text {
+      color: #6b7280;
+      font-style: italic;
+      font-size: 14px;
+    }
+    .empty, .error {
+      padding: 16px;
+      border-radius: 10px;
+      font-size: 14px;
+    }
+    .empty {
+      background: #fff;
+      color: #6b7280;
+      border: 1px dashed #d1d5db;
+    }
+    .error {
+      background: #fef2f2;
+      color: #b91c1c;
+      border: 1px solid #fecaca;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>对话清理器</h1>
+    <div class="desc">
+      上传或粘贴包含 <code>messages</code> 的 JSON。工具会自动去除
+      <code>TOOL_SEARCH</code>、<code>TOOL_OPEN</code>、<code>CONTENT_RISK</code>
+      等字段，只保留 USER 的 <code>REQUEST</code> 文字和 ASSISTANT 的 <code>RESPONSE</code> 文字。
+      勾选“保留思考”后，还会额外保留 ASSISTANT 的 <code>THINK</code> 内容。
+    </div>
+
+    <div class="toolbar">
+      <label class="file-label">
+        选择 JSON 文件
+        <input type="file" id="fileInput" accept=".json,application/json" />
+      </label>
+      <button class="primary" id="parseBtn">解析粘贴内容</button>
+      <label class="toggle" title="勾选后额外保留 ASSISTANT 的 THINK 片段">
+        <input type="checkbox" id="keepThink" />
+        保留思考（THINK）
+      </label>
+      <button id="copyBtn">复制结果</button>
+      <button id="downloadBtn">下载 TXT</button>
+      <button id="clearBtn">清空</button>
+    </div>
+
+    <textarea id="jsonInput" placeholder="把 JSON 粘贴到这里，然后点击“解析粘贴内容”..."></textarea>
+    <div id="output"></div>
+  </div>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const jsonInput = document.getElementById('jsonInput');
+    const parseBtn = document.getElementById('parseBtn');
+    const keepThink = document.getElementById('keepThink');
+    const copyBtn = document.getElementById('copyBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const output = document.getElementById('output');
+
+    let currentLines = [];
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function extractDialogue(data, includeThink) {
+      let messages = [];
+
+      if (Array.isArray(data)) {
+        messages = data;
+      } else if (data && Array.isArray(data.messages)) {
+        messages = data.messages;
+      }
+
+      const lines = [];
+
+      for (const msg of messages) {
+        if (!msg || typeof msg !== 'object') continue;
+
+        const role = String(msg.role || '').toUpperCase();
+        if (role !== 'USER' && role !== 'ASSISTANT') continue;
+
+        const fragments = Array.isArray(msg.fragments) ? msg.fragments : [];
+
+        for (const fragment of fragments) {
+          if (!fragment || typeof fragment.content !== 'string') continue;
+
+          const content = fragment.content.trim();
+          if (!content) continue;
+
+          const type = String(fragment.type || '').toUpperCase();
+
+          if (role === 'USER' && type === 'REQUEST') {
+            lines.push({ label: '用户', kind: 'user', text: content });
+          } else if (role === 'ASSISTANT' && type === 'RESPONSE') {
+            lines.push({ label: 'AI', kind: 'ai', text: content });
+          } else if (role === 'ASSISTANT' && type === 'THINK' && includeThink) {
+            lines.push({ label: '思考', kind: 'think', text: content });
+          }
+        }
+      }
+
+      return lines;
+    }
+
+    function render(lines) {
+      if (!lines.length) {
+        output.innerHTML = '<div class="empty">没有找到可显示的 USER / ASSISTANT 文字。</div>';
+        return;
+      }
+
+      output.innerHTML = lines.map(item => {
+        return `
+          <div class="bubble ${item.kind}">
+            <div class="label">${escapeHtml(item.label)}</div>
+            <div class="text">${escapeHtml(item.text)}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function getPlainText(lines) {
+      return lines
+        .map(item => `${item.label}：\n${item.text}`)
+        .join('\n\n---\n\n');
+    }
+
+    function parseJsonText(text) {
+      try {
+        const data = JSON.parse(text);
+        currentLines = extractDialogue(data, keepThink.checked);
+        render(currentLines);
+      } catch (error) {
+        currentLines = [];
+        output.innerHTML = `<div class="error">JSON 解析失败：${escapeHtml(error.message)}</div>`;
+      }
+    }
+
+    parseBtn.addEventListener('click', () => {
+      parseJsonText(jsonInput.value);
+    });
+
+    keepThink.addEventListener('change', () => {
+      if (jsonInput.value.trim()) {
+        parseJsonText(jsonInput.value);
+      }
+    });
+
+    fileInput.addEventListener('change', event => {
+      const file = event.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        jsonInput.value = reader.result;
+        parseJsonText(jsonInput.value);
+      };
+      reader.readAsText(file, 'UTF-8');
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      if (!currentLines.length) {
+        alert('没有结果可复制。');
+        return;
+      }
+
+      const text = getPlainText(currentLines);
+
+      try {
+        await navigator.clipboard.writeText(text);
+        alert('已复制到剪贴板。');
+      } catch (error) {
+        alert('复制失败，请手动选择结果复制。');
+      }
+    });
+
+    downloadBtn.addEventListener('click', () => {
+      if (!currentLines.length) {
+        alert('没有结果可下载。');
+        return;
+      }
+
+      const text = getPlainText(currentLines);
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+
+      a.href = url;
+      a.download = keepThink.checked ? '对话清理结果-含思考.txt' : '对话清理结果.txt';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
+
+    clearBtn.addEventListener('click', () => {
+      jsonInput.value = '';
+      output.innerHTML = '';
+      currentLines = [];
+      fileInput.value = '';
+    });
+  </script>
+</body>
+</html>
