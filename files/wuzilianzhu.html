@@ -235,8 +235,8 @@
       radial-gradient(circle at 33% 27%, var(--gloss-strong) 0%, var(--gloss-mid) 8%, var(--gloss-none) 31%),
       radial-gradient(circle at 38% 34%, var(--b-hi) 0%, var(--b) 54%, var(--b-lo) 100%);
     box-shadow:inset 0 -1px 2px var(--ball-shade), inset 0 1px 1px var(--ball-rim), 0 2px 5px var(--ball-shade);
-    transition:transform .16s cubic-bezier(.22,.7,.3,1.25), box-shadow .16s ease;
-    will-change:transform;
+    /* 只给阴影过渡；位移完全交给 Web Animations，避免两条 transform 动画竞争；空闲球不常驻合成层。 */
+    transition:box-shadow .16s ease;
   }
   .c0{--b-hi:var(--c0-hi); --b:var(--c0); --b-lo:var(--c0-lo)}
   .c1{--b-hi:var(--c1-hi); --b:var(--c1); --b-lo:var(--c1-lo)}
@@ -645,7 +645,7 @@
     transform:scale(1.12);
     box-shadow:0 0 0 2px var(--ivory), 0 0 0 4px var(--ivory-fade), 0 4px 9px var(--ball-shade), inset 0 -1px 2px var(--ball-shade);
   }
-  .ball.moving{z-index:4}
+  .ball.moving{z-index:4;will-change:transform;transition:none}
   .ball.enter{animation:ballIn .28s cubic-bezier(.2,.8,.3,1.15) both}
   .ball.clearing{animation:ballOut .32s ease forwards; pointer-events:none}
   @keyframes ballIn{
@@ -1631,11 +1631,12 @@
     }
     var edges = path.length - 1;
     var duration = reduceMotion ? 0 : Math.min(MOVE_MAX_MS, MOVE_MIN_MS + (edges - 1) * (MOVE_MAX_MS - MOVE_MIN_MS) / (N - 2));
+    var animation = null;
     if (!reduceMotion && typeof ball.animate === 'function') {
       ball.classList.add('moving');
-      ball.animate(frames, { duration: duration, easing: 'linear', fill: 'both' });
+      animation = ball.animate(frames, { duration: duration, easing: 'linear', fill: 'both' });
     }
-    return { ball: ball, duration: duration };
+    return { ball: ball, duration: duration, animation: animation };
   }
 
   function addEnterBall(i, color, delay) {
@@ -1828,7 +1829,12 @@
     emitTelemetry('move-start', { from: from, to: to, round: my, N: N });
 
     var anim = animateAlongPath(path, my);
-    await wait(anim.duration);
+    if (anim.animation) {
+      // 以位移本身的完成事件为准，不再用独立定时器猜动画何时结束；取消/异常时才退回计时等待。
+      try { await anim.animation.finished; } catch (e) { await wait(anim.duration); }
+    } else {
+      await wait(anim.duration);
+    }
     if (my !== round) return true;
     anim.ball.classList.remove('moving');
     board[from] = null;
