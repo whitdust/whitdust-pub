@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>五子连珠 · 白尘的小游戏</title>
+<link rel="icon" href="../favicon.svg">
 <meta name="description" content="五子连珠：10×10、11×11、12×12 三种棋盘，七色玻璃珠，沿空路换位，五连即消。">
 <script src="theme.js"></script>
 <script src="back.js"></script>
@@ -854,7 +855,7 @@
 (function () {
   'use strict';
 
-  var SIZES = [10, 11, 12], N = 12, K = 7, START = 5;
+  var SIZES = [10, 11, 12], N = 12, K = 7, START = 10;
   var MOVE_MIN_MS = 100, MOVE_MAX_MS = 200, CLEAR_MS = 320, SPAWN_MS = 280, ENTER_STAGGER = 95, LUCKY_MS = 1600;
   var PRAISE_MS = 1250;
   // 评价词只做等级反馈，不改分。同档词随机取一个；同档内没有高低之分。
@@ -873,8 +874,29 @@
   var DIFFICULTY_CONFIG = {
     easy:   { minSpawn: 1, maxSpawn: 2, label: '球更少：原有随机1～3颗，本档最多给2颗' },
     normal: { minSpawn: 1, maxSpawn: 3, label: '原始随机1～3颗' },
-    hard:   { minSpawn: 1, maxSpawn: 3, adversarial: true, decoy: true, colorBias: -0.025, positionBeta: 0.040, label: '认真刁难：多球时一颗卡位、其余落向空白处放烟幕；生成仍为随机1～3颗' }
+    hard:   { minSpawn: 1, maxSpawn: 3, adversarial: true, decoy: true, colorBias: -0.025, positionBeta: 0.040, label: '热度困难：消除升温后多生球并提高战术球；三连起堵，四连只堵一次；失误逐级进入三阶段白给' }
   };
+  var LAB_VERSION = 'v18-heat-staged', LAB_GAME_VERSION = 'v18-heat-staged';
+  // 实验困难档：只靠“消除热度”驱动。数值在 lab/tuning.json，调参脚本 tune.mjs 可在线热更新。
+  // A烟雾弹 / B相邻异色 / C封锁通道 / D三连起堵。每批 B/C 合计最多1颗、D最多1颗，其余A。
+  var LAB_TUNING_DEFAULTS = {
+    baseMean: 1.15, peakMean: 2.40, clearGain: 0.35, heatDecay: 0.12,
+    specialChanceBase: 0.06, specialChanceGain: 0.54, tacticalKnitShare: 0.55,
+    threatBlockChance: 0.65, dBlockBeta: 1.00, cBlockBeta: 0.90, openingTurns: 4,
+    reliefGraceTurns: 20, reliefAfterMisses: 5, reliefEscalateAfterMisses: 3,
+    reliefStage1Turns: 2, reliefStage2Turns: 3,
+    reliefCoolStage1: 0.35, reliefCoolStage2: 0.55, reliefCoolStage3: 0.75
+  };
+  var LAB_TUNING_KEYS = Object.keys(LAB_TUNING_DEFAULTS);
+  var LAB_TUNING_RANGES = {
+    baseMean: [1, 3], peakMean: [1, 3], clearGain: [0, 1], heatDecay: [0, 1],
+    specialChanceBase: [0, 1], specialChanceGain: [0, 1], tacticalKnitShare: [0, 1],
+    threatBlockChance: [0, 1], dBlockBeta: [0.05, 5], cBlockBeta: [0.05, 5], openingTurns: [0, 10],
+    reliefGraceTurns: [0, 40], reliefAfterMisses: [1, 12], reliefEscalateAfterMisses: [1, 12],
+    reliefStage1Turns: [1, 8], reliefStage2Turns: [1, 8],
+    reliefCoolStage1: [0, 1], reliefCoolStage2: [0, 1], reliefCoolStage3: [0, 1]
+  };
+  var LAB_TUNING = Object.assign({}, LAB_TUNING_DEFAULTS);
   // v7 盘面收支模型：先定每个“有生成回合”的目标实际期望球数 μ(f)，再反求名义概率。
   // f=已占/总格。前半盘从 μ0 线性降到半盘 1.25；后半盘继续线性降到满盘 1.0。
   // 非对称保底只约束连续 2、3（最多连二），1 不限，所以实际 μ 可低于 1.25。
@@ -904,6 +926,7 @@
   var luckyEl = document.getElementById('lucky');
   var praiseEl = document.getElementById('praise');
   var liveEl = document.getElementById('live');
+  var labHudEl = document.getElementById('lab-hud');
   var sizeBtns = Array.prototype.slice.call(document.querySelectorAll('.size-btn'));
   var skinBtns = Array.prototype.slice.call(document.querySelectorAll('.skin-btn'));
   var diffBtns = Array.prototype.slice.call(document.querySelectorAll('.diff-btn'));
@@ -920,7 +943,8 @@
   var comboStreak = 0; // 连续多少个回合由玩家移动造成消除；倍率 1.0 / 1.5 / 2.0 封顶
   var gen = [], prevGroup = [];   // 累计生成次数（配平权重） / 上一回合生出的颜色组
   var comboCoach = null, completedPivots = {}, coachRest = 0; // 高难AI的交叉搭建状态；搭好后休整一轮专事封堵，再开下一题
-  var round = 0;
+  var round = 0, movesDone = 0, heat = 0, labTuningLoaded = false, labBlockedFours = {};
+  var dryStreak = 0, reliefStage = 0, reliefLeft = 0, reliefTurnStage = 0, lastRelief = false;
   var cursor = null;
   var luckyTimer = null;
   var praiseTimer = null, lastPraiseWord = '', praiseRng = Math.random;
@@ -936,8 +960,32 @@
   function inBounds(r, c) { return r >= 0 && r < N && c >= 0 && c < N; }
   function idxOf(r, c) { return r * N + c; }
   function announce(text) { if (liveEl) liveEl.textContent = text; }
-  // v16 困难加入多球烟幕；测试阶段每次改规则都换新键，旧分保留不读取。
-  function bestKey(n) { return 'whitdust-wuzilianzhu-v16-best-' + difficulty + '-' + n; }
+  function isLabHard() { return difficulty === 'hard'; }
+  function refreshLabHud() {
+    if (!labHudEl) return;
+    if (!isLabHard()) {
+      labHudEl.textContent = '热度实验版 · 当前' + DIFFICULTY_NAMES[difficulty] + '沿用 v16；切到困难试新规则';
+      labHudEl.dataset.phase = 'base';
+      return;
+    }
+    var p = labHeatState();
+    var hudProbs = spawnProbabilities(), hudMean = hudProbs[0] + 2 * hudProbs[1] + 3 * hudProbs[2];
+    var reliefNote = '';
+    if (reliefTurnStage === 3) reliefNote = '白给三阶段·每手1球 · ';
+    else if (reliefTurnStage > 0) {
+      var rn = reliefTurnStage === 2 ? '白给二阶段·每手1–2球' : '白给一阶段·只烟雾';
+      reliefNote = reliefLeft > 0 ? (rn + '余' + reliefLeft + '手 · ') : ('本手' + rn + ' · ');
+    }
+    if (labOpeningActive()) {
+      var left = Math.max(0, Math.floor(LAB_TUNING.openingTurns) - movesDone);
+      labHudEl.textContent = 'v18 开局2–3球（余' + left + '手）· ' + reliefNote + '热度 ' + p.heat.toFixed(2) + ' · 战术 ' + Math.round(p.specialChance * 100) + '%';
+    } else {
+      labHudEl.textContent = 'v18 ' + reliefNote + '热度 ' + p.heat.toFixed(2) + ' · 均量 ' + hudMean.toFixed(2) + ' · 战术概率 ' + Math.round(p.specialChance * 100) + '%';
+    }
+    labHudEl.dataset.heat = p.heat.toFixed(3);
+  }
+  // 实验规则再次改版，换新键，旧实验分不读取。
+  function bestKey(n) { return 'whitdust-wuzilianzhu-v18-best-' + difficulty + '-' + n; }
   function readBest(n) {
     try {
       var raw = localStorage.getItem(bestKey(n));
@@ -1166,6 +1214,90 @@
 
   function canMove(from, to, b) { return findPath(from, to, b) !== null; }
 
+  // 统一热度：玩家消除升温并立刻作用于本手生成；未消除则先降温再生成。
+  function labHeatState(overrideHeat) {
+    var h = Math.max(0, Math.min(1, overrideHeat === undefined ? heat : Number(overrideHeat)));
+    var mean = LAB_TUNING.baseMean + (LAB_TUNING.peakMean - LAB_TUNING.baseMean) * h;
+    mean = Math.max(1, Math.min(3, mean));
+    var sc = LAB_TUNING.specialChanceBase + LAB_TUNING.specialChanceGain * h;
+    return { version: LAB_VERSION, heat: h, mean: mean, probs: nominalProbsForMean(mean), specialChance: Math.max(0, Math.min(1, sc)) };
+  }
+  function labUpdateHeat(prev, cleared) {
+    if (cleared) return Math.min(1, prev + LAB_TUNING.clearGain);
+    return Math.max(0, prev - LAB_TUNING.heatDecay);
+  }
+  // 三阶段白给状态机：
+  // 普通→连续5手未消→一阶段(2手)；一阶段后重新在普通回合数3手→二阶段(3手)；二阶段后再数3手→三阶段(无限)。
+  // 前20手宽限不触发但未消计数照常累加；白给回合不计入下一阶段；任何消除在本手白给结算后重置全部逻辑。
+  // 白给期只出烟雾；热度不升只降，阶段越高冷却率越大；二阶段封顶2颗，三阶段固定1颗。
+  function labReliefRate(stage) {
+    return Math.max(0, Math.min(1, stage === 1 ? LAB_TUNING.reliefCoolStage1 : stage === 2 ? LAB_TUNING.reliefCoolStage2 : stage === 3 ? LAB_TUNING.reliefCoolStage3 : 0));
+  }
+  function labReliefActive() {
+    return reliefStage > 0 && (reliefStage === 3 || reliefLeft > 0);
+  }
+  function labTurnTransition(prevHeat, cleared) {
+    var turnNo = movesDone + 1, triggered = false, nextHeat, activeBefore = labReliefActive();
+    var grace = Math.max(0, Math.floor(LAB_TUNING.reliefGraceTurns));
+    if (activeBefore) {
+      reliefTurnStage = reliefStage;
+      nextHeat = Math.max(0, prevHeat * (1 - labReliefRate(reliefTurnStage)));
+      if (cleared) {
+        reliefStage = 0; reliefLeft = 0; dryStreak = 0;
+      } else {
+        dryStreak = 0;
+        if (reliefTurnStage !== 3) reliefLeft = Math.max(0, reliefLeft - 1);
+      }
+      lastRelief = true;
+      return { heat: nextHeat, active: true, triggered: false, stage: reliefTurnStage, remaining: reliefTurnStage === 3 ? -1 : reliefLeft, dryStreak: dryStreak };
+    }
+    if (cleared) {
+      dryStreak = 0; reliefStage = 0; reliefLeft = 0; reliefTurnStage = 0; lastRelief = false;
+      return { heat: Math.min(1, prevHeat + LAB_TUNING.clearGain), active: false, triggered: false, stage: 0, remaining: 0, dryStreak: 0 };
+    }
+    dryStreak += 1;
+    var need = reliefStage === 0 ? Math.floor(LAB_TUNING.reliefAfterMisses) : Math.floor(LAB_TUNING.reliefEscalateAfterMisses);
+    if (turnNo > grace && dryStreak >= need) {
+      if (reliefStage === 0) { reliefStage = 1; reliefLeft = Math.floor(LAB_TUNING.reliefStage1Turns); }
+      else if (reliefStage === 1) { reliefStage = 2; reliefLeft = Math.floor(LAB_TUNING.reliefStage2Turns); }
+      else if (reliefStage === 2) { reliefStage = 3; reliefLeft = 0; }
+      if (reliefStage > 0) triggered = true;
+    }
+    if (triggered) {
+      reliefTurnStage = reliefStage; dryStreak = 0;
+      nextHeat = Math.max(0, prevHeat * (1 - labReliefRate(reliefStage)));
+      if (reliefStage !== 3) reliefLeft = Math.max(0, reliefLeft - 1);
+      lastRelief = true;
+      return { heat: nextHeat, active: true, triggered: true, stage: reliefStage, remaining: reliefStage === 3 ? -1 : reliefLeft, dryStreak: 0 };
+    }
+    reliefTurnStage = 0; lastRelief = false;
+    return { heat: Math.max(0, prevHeat - LAB_TUNING.heatDecay), active: false, triggered: false, stage: 0, remaining: 0, dryStreak: dryStreak };
+  }
+  function labOpeningActive() {
+    return isLabHard() && movesDone < Math.floor(LAB_TUNING.openingTurns);
+  }
+  function applyLabTuning(obj, quiet) {
+    if (!obj || typeof obj !== 'object') return false;
+    var next = Object.assign({}, LAB_TUNING), changed = false, i, k, v;
+    for (i = 0; i < LAB_TUNING_KEYS.length; i++) {
+      k = LAB_TUNING_KEYS[i]; v = Number(obj[k]);
+      if (obj[k] === undefined || obj[k] === null || obj[k] === '') continue;
+      if (!isFinite(v)) return false;
+      var range = LAB_TUNING_RANGES[k];
+      if (v < range[0] || v > range[1]) return false;
+      if ((k === 'openingTurns' || k === 'reliefAfterMisses' || k === 'reliefEscalateAfterMisses' || k === 'reliefStage1Turns' || k === 'reliefStage2Turns' || k === 'reliefGraceTurns') && Math.floor(v) !== v) return false;
+      next[k] = v;
+    }
+    if (next.baseMean > next.peakMean) return false;
+    for (i = 0; i < LAB_TUNING_KEYS.length; i++) {
+      k = LAB_TUNING_KEYS[i];
+      if (Math.abs(next[k] - LAB_TUNING[k]) > 1e-12) { LAB_TUNING[k] = next[k]; changed = true; }
+    }
+    if (changed) refreshLabHud();
+    if (changed && !quiet && labTuningLoaded) announce('实验数值已实时更新');
+    return true;
+  }
+
   // 当前占用率对应的目标实际期望球数 μ(f)。
   function spawnTargetMean(f) {
     f = Math.max(0, Math.min(1, f));
@@ -1204,6 +1336,15 @@
 
   // 按当前棋盘占用率实时算这一批生成 1/2/3 颗的名义概率（已含保底补偿）；返回 [p1,p2,p3]。
   function spawnProbabilities(b) {
+    if (isLabHard()) {
+      if (reliefTurnStage === 3) return [1, 0, 0];
+      var labProbs = labOpeningActive() ? [0, 0.5, 0.5] : labHeatState().probs.slice();
+      if (reliefTurnStage === 2) {
+        var low = labProbs[0] + labProbs[1];
+        return low > 0 ? [labProbs[0] / low, labProbs[1] / low, 0] : [1, 0, 0];
+      }
+      return labProbs;
+    }
     b = b || board;
     var totalCells = N * N;
     var occ = 0;
@@ -1217,7 +1358,7 @@
   // 在其余两种里按当前实时名义概率归一化后重抽。1 颗不设连出上限。
   function chooseSpawnCount() {
     var probs = spawnProbabilities();
-    var forced = (lastCount === 2 || lastCount === 3) && streak >= 2;
+    var forced = !isLabHard() && (lastCount === 2 || lastCount === 3) && streak >= 2;
     var total = 0;
     for (var i = 0; i < 3; i++) if (!forced || i + 1 !== lastCount) total += probs[i];
     var roll = rng() * total;
@@ -1533,6 +1674,262 @@
       out[k] = decoy; board[decoy] = colors[k]; avail.splice(avail.indexOf(decoy), 1);
     }
     return out;
+  }
+
+  /* ---------- v17 实验：贴团 / 隔位留路 ---------- */
+  // 八邻域用于“颜色互不相邻”（横竖斜都能计分）；四邻域用于判断占路与隔一格。
+  function labNeighbourStats(b, idx) {
+    var r = Math.floor(idx / N), c = idx % N, total = 0, orth = 0, forbidden = {};
+    for (var dr = -1; dr <= 1; dr++) for (var dc = -1; dc <= 1; dc++) {
+      if (!dr && !dc) continue;
+      var rr = r + dr, cc = c + dc;
+      if (!inBounds(rr, cc)) continue;
+      var v = b[rr * N + cc];
+      if (v === null || v === undefined) continue;
+      total += 1;
+      forbidden[v] = true;
+      if (!dr || !dc) orth += 1;
+    }
+    return { total: total, orth: orth, forbidden: forbidden };
+  }
+  // 给一颗已经选好颜色的球找特殊落点；颜色仍由原 chooseSpawnColors 配平，只改变这一颗的位置。
+  function labRowsForColor(work, empties, mode, color, level, strictOnly) {
+    var rows = [], maxScore = -Infinity;
+    for (var e = 0; e < empties.length; e++) {
+      var idx = empties[e];
+      if (work[idx] !== null && work[idx] !== undefined) continue;
+      if (labIsProtectedEndpoint(work, idx)) continue;
+      var st = labNeighbourStats(work, idx), score;
+      if (strictOnly) {
+        if (st.forbidden[color]) continue;
+      } else if (linesCompletedAt(work, idx, color) > 0) continue; // 应急也绝不直接送五
+      if (mode === 'knit') {
+        if (level === 'primary') {
+          if (st.total === 0) continue;
+          score = st.total * 6 + st.orth * 3;
+        } else if (st.total > 0) score = st.total * 4 + st.orth - nearestOccupiedDistance(work, idx) * 0.2;
+        else score = -nearestOccupiedDistance(work, idx);
+      } else {
+        var d = nearestOccupiedDistance(work, idx);
+        if (level === 'primary') {
+          if (st.total > 0) continue;
+          score = 100 - Math.abs(d - 2) * 4;
+        } else score = -st.total * 30 - st.orth * 2 - Math.min(d, 4);
+      }
+      rows.push({ idx: idx, score: score });
+      if (score > maxScore) maxScore = score;
+    }
+    return { rows: rows, maxScore: maxScore, beta: mode === 'knit' && level === 'primary' ? 1.15 : 0.80 };
+  }
+  function chooseLabPositionForColor(work, empties, mode, color) {
+    var tries = [[0, true], [1, true], [0, false], [1, false]];
+    for (var t = 0; t < tries.length; t++) {
+      var built = labRowsForColor(work, empties, mode, color, tries[t][0] ? 'primary' : 'secondary', tries[t][1]);
+      if (!built.rows.length) continue;
+      var idx = weightedIndex(built.rows, built.beta, built.maxScore), st = labNeighbourStats(work, idx);
+      return { idx: idx, contacts: st.total, orthContacts: st.orth, relaxed: !tries[t][1] };
+    }
+    return null;
+  }
+  /* ---------- D 三连起堵：扫四轴连续同色 >=3，只占其开放延伸位 ---------- */
+  function labThreatTargets(b) {
+    var ends = {}, runs = [];
+    for (var d = 0; d < 4; d++) {
+      var dr = LINE_AXES[d][0], dc = LINE_AXES[d][1];
+      for (var r = 0; r < N; r++) for (var c = 0; c < N; c++) {
+        var idx = r * N + c, col = b[idx];
+        if (col === null || col === undefined) continue;
+        var pr = r - dr, pc = c - dc;
+        if (inBounds(pr, pc) && b[pr * N + pc] === col) continue; // 只从连续段头起算
+        var len = 0, rr = r, cc = c;
+        while (inBounds(rr, cc) && b[rr * N + cc] === col) { len++; rr += dr; cc += dc; }
+        if (len < 3) continue;
+        runs.push({ color: col, length: len, dr: dr, dc: dc, start: idx });
+        if (inBounds(pr, pc) && (b[pr * N + pc] === null || b[pr * N + pc] === undefined)) {
+          var bi = pr * N + pc;
+          (ends[bi] = ends[bi] || []).push({ color: col, length: len });
+        }
+        if (inBounds(rr, cc) && (b[rr * N + cc] === null || b[rr * N + cc] === undefined)) {
+          var ai = rr * N + cc;
+          (ends[ai] = ends[ai] || []).push({ color: col, length: len });
+        }
+      }
+    }
+    return { ends: ends, runs: runs };
+  }
+  // 四连保护：同一段四连同色珠，无论哪一端，被新生成的异色球挡过一次后就永久记住，直到玩家拆掉这段四连。
+  function labFourRuns(b) {
+    var runs = [];
+    for (var d = 0; d < 4; d++) {
+      var dr = LINE_AXES[d][0], dc = LINE_AXES[d][1];
+      for (var r = 0; r < N; r++) for (var c = 0; c < N; c++) {
+        var idx = r * N + c, col = b[idx];
+        if (col === null || col === undefined) continue;
+        var pr = r - dr, pc = c - dc;
+        if (inBounds(pr, pc) && b[pr * N + pc] === col) continue;
+        var len = 0, rr = r, cc = c;
+        while (inBounds(rr, cc) && b[rr * N + cc] === col) { len++; rr += dr; cc += dc; }
+        if (len < 4) continue;
+        var ends = [];
+        if (inBounds(pr, pc) && (b[pr * N + pc] === null || b[pr * N + pc] === undefined)) ends.push(pr * N + pc);
+        if (inBounds(rr, cc) && (b[rr * N + cc] === null || b[rr * N + cc] === undefined)) ends.push(rr * N + cc);
+        runs.push({ key: d + ':' + idx + ':' + len + ':' + col, color: col, length: len, ends: ends });
+      }
+    }
+    return runs;
+  }
+  function labPruneBlockedFours(b) {
+    var active = {}, runs = labFourRuns(b);
+    for (var i = 0; i < runs.length; i++) active[runs[i].key] = true;
+    for (var k in labBlockedFours) if (!active[k]) delete labBlockedFours[k];
+    return runs;
+  }
+  function labIsProtectedEndpoint(b, idx) {
+    var runs = labFourRuns(b);
+    for (var i = 0; i < runs.length; i++) if (labBlockedFours[runs[i].key] && runs[i].ends.indexOf(idx) !== -1) return true;
+    return false;
+  }
+  function labRegisterFourBlock(idx, color) {
+    var runs = labFourRuns(board), locked = [];
+    for (var i = 0; i < runs.length; i++) {
+      if (runs[i].color === color || runs[i].ends.indexOf(idx) === -1) continue;
+      if (!labBlockedFours[runs[i].key]) locked.push(runs[i].key);
+      labBlockedFours[runs[i].key] = true;
+    }
+    return locked;
+  }
+  function chooseLabThreatBlockPosition(color, empties) {
+    var info = labThreatTargets(board), rows = [], maxScore = -Infinity;
+    for (var e = 0; e < empties.length; e++) {
+      var idx = empties[e], owners = info.ends[idx];
+      if (!owners || board[idx] !== null && board[idx] !== undefined) continue;
+      if (labIsProtectedEndpoint(board, idx)) continue;
+      var bad = false, longest = 0;
+      for (var o = 0; o < owners.length; o++) { if (owners[o].color === color) bad = true; if (owners[o].length > longest) longest = owners[o].length; }
+      if (bad || linesCompletedAt(board, idx, color) > 0) continue;
+      var score = longest * 10 - adversarialAffinity(board, idx, color) * 0.2;
+      rows.push({ idx: idx, score: score });
+      if (score > maxScore) maxScore = score;
+    }
+    if (!rows.length) return null;
+    return weightedIndex(rows, LAB_TUNING.dBlockBeta, maxScore);
+  }
+
+  /* ---------- C 封锁通道：找四连通空路里的真割点，把一块可通行区切成更多块 ---------- */
+  function labEmptyComponentCount(b, skip) {
+    var seen = {}, comps = 0, T = N * N;
+    for (var s = 0; s < T; s++) {
+      if (s === skip || (b[s] !== null && b[s] !== undefined) || seen[s]) continue;
+      comps += 1; seen[s] = true;
+      var q = [s];
+      for (var h = 0; h < q.length; h++) {
+        var i = q[h], r = Math.floor(i / N), c = i % N;
+        for (var d = 0; d < 4; d++) {
+          var rr = r + DIRS[d][0], cc = c + DIRS[d][1];
+          if (!inBounds(rr, cc)) continue;
+          var j = rr * N + cc;
+          if (j === skip || seen[j] || (b[j] !== null && b[j] !== undefined)) continue;
+          seen[j] = true; q.push(j);
+        }
+      }
+    }
+    return comps;
+  }
+  function labChannelImpacts(b, empties) {
+    var before = labEmptyComponentCount(b, -1), rows = {}, i;
+    for (i = 0; i < empties.length; i++) {
+      var idx = empties[i];
+      if (b[idx] !== null && b[idx] !== undefined) continue;
+      var r = Math.floor(idx / N), c = idx % N, orth = 0;
+      for (var d = 0; d < 4; d++) { var rr = r + DIRS[d][0], cc = c + DIRS[d][1]; if (inBounds(rr, cc) && (b[rr * N + cc] === null || b[rr * N + cc] === undefined)) orth++; }
+      if (orth < 2) continue;
+      var impact = labEmptyComponentCount(b, idx) - before;
+      if (impact > 0) rows[idx] = impact;
+    }
+    return rows;
+  }
+  function chooseLabChannelPosition(color, empties) {
+    var impacts = labChannelImpacts(board, empties), rows = [], maxScore = -Infinity;
+    for (var e = 0; e < empties.length; e++) {
+      var idx = empties[e], impact = impacts[idx];
+      if (!impact || linesCompletedAt(board, idx, color) > 0) continue;
+      if (labIsProtectedEndpoint(board, idx)) continue;
+      var score = impact * 100 - adversarialAffinity(board, idx, color) * 0.3;
+      rows.push({ idx: idx, score: score });
+      if (score > maxScore) maxScore = score;
+    }
+    if (!rows.length) return null;
+    return weightedIndex(rows, LAB_TUNING.cBlockBeta, maxScore);
+  }
+  function chooseLabSmokePosition(color, empties) {
+    var rows = [], maxScore = -Infinity;
+    for (var e = 0; e < empties.length; e++) {
+      var idx = empties[e];
+      if (board[idx] !== null && board[idx] !== undefined) continue;
+      if (labIsProtectedEndpoint(board, idx)) continue;
+      var dist = nearestOccupiedDistance(board, idx), own = adversarialAffinity(board, idx, color);
+      var score = dist * 3 - own * 0.8;
+      if (linesCompletedAt(board, idx, color) > 0) score -= 100;
+      rows.push({ idx: idx, score: score });
+      if (score > maxScore) maxScore = score;
+    }
+    if (!rows.length) return chooseDecoyPosition(color, empties);
+    return weightedIndex(rows, 0.30, maxScore);
+  }
+
+  // 每批：B/C 合计最多一颗、D最多一颗，其余全是A烟雾；类型先分配，落点失败按 C→B→A、D→A 退回。
+  function chooseLabBatch(colors, empties, state) {
+    var n = colors.length, types = new Array(n), positions = new Array(n), details = new Array(n);
+    for (var z = 0; z < n; z++) types[z] = 'smoke';
+    if (!n) return { colors: colors.slice(), positions: [], types: [], details: [], specialSlot: -1, dSlot: -1, specialRoll: false, dRoll: false, counts: { smoke: 0, knit: 0, channel: 0, threat: 0 }, fallbackA: 0, fourLocked: [], relief: !!state.relief };
+    labPruneBlockedFours(board);
+    var specialSlot = -1, specialRoll = false, dSlot = -1, dRoll = false, rest = [], i;
+    if (!state.relief) {
+      specialRoll = rng() < state.specialChance;
+      if (specialRoll) {
+        specialSlot = Math.floor(rng() * n);
+        types[specialSlot] = rng() < LAB_TUNING.tacticalKnitShare ? 'knit' : 'channel';
+      }
+      for (i = 0; i < n; i++) if (i !== specialSlot) rest.push(i);
+      if (rest.length && LAB_TUNING.threatBlockChance > 0) {
+        dRoll = rng() < LAB_TUNING.threatBlockChance;
+        if (dRoll) { dSlot = rest[Math.floor(rng() * rest.length)]; types[dSlot] = 'threat'; }
+      }
+    }
+    var remaining = empties.slice(), order = [], fallbackA = 0, fourLocked = [];
+    if (specialSlot >= 0) order.push(specialSlot);
+    if (dSlot >= 0) order.push(dSlot);
+    for (i = 0; i < n; i++) if (types[i] === 'smoke') order.push(i);
+    for (var oi = 0; oi < order.length; oi++) {
+      var slot = order[oi], color = colors[slot], idx = null, kind = types[slot];
+      if (kind === 'knit') idx = pickIdx(chooseLabPositionForColor(board, remaining, 'knit', color));
+      else if (kind === 'channel') {
+        idx = chooseLabChannelPosition(color, remaining);
+        if (idx === null) { kind = 'knit'; idx = pickIdx(chooseLabPositionForColor(board, remaining, 'knit', color)); }
+      } else if (kind === 'threat') {
+        idx = chooseLabThreatBlockPosition(color, remaining);
+      }
+      if (idx === null || idx === undefined) {
+        if (kind === 'threat' || kind === 'channel' || kind === 'knit') fallbackA += 1;
+        kind = 'smoke';
+        idx = chooseLabSmokePosition(color, remaining);
+      }
+      types[slot] = kind; positions[slot] = idx;
+      var lockedNow = labRegisterFourBlock(idx, color);
+      for (var lk = 0; lk < lockedNow.length; lk++) fourLocked.push(lockedNow[lk]);
+      board[idx] = color;
+      remaining.splice(remaining.indexOf(idx), 1);
+    }
+    function pickIdx(res) { return res && typeof res === 'object' ? res.idx : res; }
+    var counts = { smoke: 0, knit: 0, channel: 0, threat: 0 };
+    for (i = 0; i < n; i++) counts[types[i]] += 1;
+    return { colors: colors.slice(), positions: positions, types: types, details: details, specialSlot: specialSlot, dSlot: dSlot, specialRoll: specialRoll, dRoll: dRoll, counts: counts, fallbackA: fallbackA, fourLocked: fourLocked, relief: !!state.relief };
+  }
+
+  function labCounts(types) {
+    var c = { smoke: 0, knit: 0, channel: 0, threat: 0 };
+    for (var i = 0; i < types.length; i++) if (c[types[i]] !== undefined) c[types[i]] += 1;
+    return c;
   }
 
   /* ---------- 颜色：本批互不相同 + 尽量避开上一回合（最多重2色）+ 累计生成次数配平 ---------- */
@@ -1862,14 +2259,22 @@
 
     // 2) 每次有效移动都生成 1–3 个新球（v9 方案C），消除回合也补充。
     //    数量仍用校准概率 μ(f)，仅 2/3 受最多连续两次的保底约束。
+    var droughtInfo = null;
+    if (isLabHard()) { droughtInfo = labTurnTransition(heat, cleared.size > 0); heat = droughtInfo.heat; }
+    var labState = isLabHard() ? labHeatState() : null;
+    if (labState) labState.relief = droughtInfo.active;
+    var labOpening = isLabHard() && labOpeningActive();
     var rolled = chooseSpawnCount();
     var dcfg = DIFFICULTY_CONFIG[difficulty];
     var want = Math.min(dcfg.maxSpawn, Math.max(dcfg.minSpawn, rolled));
     var empties = emptyCells();
     var actual = Math.min(want, empties.length);
     var colors = drawGroup(actual);
+    var labPlan = labState ? chooseLabBatch(colors, empties, labState) : null;
+    var labCountProbs = labState ? spawnProbabilities() : null;
+    var labCountMean = labCountProbs ? (labCountProbs[0] + 2 * labCountProbs[1] + 3 * labCountProbs[2]) : labState ? labState.mean : null;
     var spawnedAt = [];
-    var hardPositions = dcfg.adversarial ? chooseHardPositions(colors.slice(0, actual), empties) : null;
+    var hardPositions = labPlan ? labPlan.positions : (dcfg.adversarial ? chooseHardPositions(colors.slice(0, actual), empties) : null);
     for (var k = 0; k < actual; k++) {
       var at = hardPositions ? hardPositions[k] : empties[Math.floor(rng() * empties.length)];
       empties.splice(empties.indexOf(at), 1);
@@ -1877,7 +2282,24 @@
       spawnedAt.push(at);
       addEnterBall(at, colors[k], reduceMotion ? 0 : k * ENTER_STAGGER);
     }
-    emitTelemetry('spawn', { wanted: want, rolled: rolled, actual: actual, colors: colors.slice(0, actual), positions: spawnedAt, decoy: hardPositions ? hardPositions.length - 1 : 0 });
+    emitTelemetry('spawn', {
+      wanted: want, rolled: rolled, actual: actual, colors: colors.slice(0, actual), positions: spawnedAt,
+      decoy: labPlan ? labPlan.counts.smoke : (hardPositions ? hardPositions.length - 1 : 0),
+      lab: labPlan ? {
+        version: LAB_VERSION, turn: movesDone + 1, heat: labState.heat, mean: labState.mean, probs: labState.probs,
+        opening: labOpening, openingLeft: labOpening ? Math.max(0, Math.floor(LAB_TUNING.openingTurns) - movesDone) : 0,
+        countMean: labCountMean, countProbs: labCountProbs,
+        specialChance: labState.specialChance, cleared: cleared.size > 0,
+        reliefActive: droughtInfo.active, reliefTriggered: droughtInfo.triggered, reliefStage: droughtInfo.stage, reliefLeft: droughtInfo.remaining, dryStreak: droughtInfo.dryStreak,
+        nextReliefStage: reliefStage,
+        types: labPlan.types.slice(), counts: labPlan.counts, specialSlot: labPlan.specialSlot, dSlot: labPlan.dSlot,
+        specialRoll: labPlan.specialRoll, dRoll: labPlan.dRoll, fallbackA: labPlan.fallbackA,
+        fourLocked: labPlan.fourLocked.slice(), fourGuards: Object.keys(labBlockedFours),
+        tuning: Object.assign({}, LAB_TUNING)
+      } : null
+    });
+    movesDone = labState ? movesDone + 1 : movesDone;
+    refreshLabHud();
     if (actual > 0) await wait(dur(SPAWN_MS + (actual - 1) * ENTER_STAGGER));
     if (my !== round) return true;
 
@@ -1902,8 +2324,14 @@
 
   /* ---------- 开局 / 重开 / 切换尺寸 ---------- */
   function scatterInitial() {
-    // 开局 5 颗：同一批里颜色各不相同，由配平权重抽取，gen 从这一刻起计数。
-    var colors = chooseSpawnColors(START, true);
+    // v18 开局10颗：先七色各一，再随机补三色各一颗，保证单色最多2颗、不会开局自带五连。
+    var order = [], i;
+    for (i = 0; i < K; i++) order.push(i);
+    for (i = K - 1; i > 0; i--) { var j = Math.floor(rng() * (i + 1)), tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
+    var colors = order.slice(), extra = order.slice();
+    for (i = extra.length - 1; i > 0; i--) { var j2 = Math.floor(rng() * (i + 1)), tmp2 = extra[i]; extra[i] = extra[j2]; extra[j2] = tmp2; }
+    for (i = 0; i < START - K; i++) colors.push(extra[i % K]);
+    for (i = 0; i < colors.length; i++) gen[colors[i]] += 1;
     var pool = [];
     for (var i = 0; i < N * N; i++) pool.push(i);
     board = new Array(N * N).fill(null);
@@ -1916,7 +2344,8 @@
   function reset() {
     round += 1;
     busy = false; over = false; selected = null;
-    score = 0; lastCount = 0; streak = 0; comboStreak = 0; comboCoach = null; completedPivots = {}; coachRest = 0;
+    score = 0; lastCount = 0; streak = 0; comboStreak = 0; comboCoach = null; completedPivots = {}; coachRest = 0; movesDone = 0; heat = 0; labBlockedFours = {};
+    dryStreak = 0; reliefStage = 0; reliefLeft = 0; reliefTurnStage = 0; lastRelief = false;
     gen = new Array(K).fill(0);
     prevGroup = [];
     if (luckyTimer) { clearTimeout(luckyTimer); luckyTimer = null; }
@@ -1927,6 +2356,7 @@
     scatterInitial();
     renderAll();
     updateScore();
+    refreshLabHud();
     announce(N + ' 乘 ' + N + ' 新的一局开始');
   }
 
@@ -1972,7 +2402,9 @@
   window.__wzlz = {
     get state() {
       return { N: N, skin: skin, difficulty: difficulty, board: board.slice(), score: score, best: best, over: over, busy: busy, selected: selected,
-        lastCount: lastCount, streak: streak, comboStreak: comboStreak, gen: gen.slice(), prevGroup: prevGroup.slice(), round: round, cursor: cursor };
+        lastCount: lastCount, streak: streak, comboStreak: comboStreak, gen: gen.slice(), prevGroup: prevGroup.slice(), round: round, cursor: cursor,
+        movesDone: movesDone, heat: heat, opening: labOpeningActive(), dryStreak: dryStreak, reliefStage: reliefStage, reliefTurnStage: reliefTurnStage, reliefLeft: reliefLeft, lastRelief: lastRelief,
+        fourGuards: Object.keys(labBlockedFours), lab: isLabHard() ? labHeatState() : null, gameVersion: LAB_GAME_VERSION };
     },
     findMatches: findMatches,
     findLines: findLines,
@@ -1990,6 +2422,25 @@
     difficulties: DIFFICULTIES.slice(),
     difficultyNames: DIFFICULTY_NAMES,
     difficultyConfig: DIFFICULTY_CONFIG,
+    gameVersion: LAB_GAME_VERSION,
+    labVersion: LAB_VERSION,
+    labTuningDefaults: Object.assign({}, LAB_TUNING_DEFAULTS),
+    get labTuning() { return Object.assign({}, LAB_TUNING); },
+    applyLabTuning: function (obj) { return applyLabTuning(obj, true); },
+    labHeatState: labHeatState,
+    labUpdateHeat: labUpdateHeat,
+    labOpeningActive: labOpeningActive,
+    labTurnTransition: labTurnTransition,
+    labReliefActive: labReliefActive,
+    chooseLabBatch: chooseLabBatch,
+    labThreatTargets: labThreatTargets,
+    labFourRuns: labFourRuns,
+    labIsProtectedEndpoint: labIsProtectedEndpoint,
+    chooseLabThreatBlockPosition: chooseLabThreatBlockPosition,
+    labChannelImpacts: labChannelImpacts,
+    chooseLabChannelPosition: chooseLabChannelPosition,
+    chooseLabSmokePosition: chooseLabSmokePosition,
+    chooseLabPositionForColor: chooseLabPositionForColor,
     setDifficulty: function (id) { return setDifficulty(id, true); },
     syncDifficultyButtons: syncDifficultyButtons,
     placementAffinity: placementAffinity,
@@ -2032,6 +2483,15 @@
       comboCoach = null; completedPivots = {}; coachRest = 0;
       gen = opts.gen ? opts.gen.slice() : new Array(K).fill(0);
       prevGroup = opts.prevGroup ? opts.prevGroup.slice() : [];
+      movesDone = opts.movesDone || 0;
+      heat = opts.heat === undefined ? 0 : Math.max(0, Math.min(1, Number(opts.heat) || 0));
+      labBlockedFours = {};
+      if (opts.fourGuards) for (var fg = 0; fg < opts.fourGuards.length; fg++) labBlockedFours[opts.fourGuards[fg]] = true;
+      dryStreak = opts.dryStreak === undefined ? 0 : Math.max(0, Math.floor(Number(opts.dryStreak) || 0));
+      reliefLeft = opts.reliefLeft === undefined ? 0 : Math.max(0, Math.floor(Number(opts.reliefLeft) || 0));
+      reliefStage = opts.reliefStage === undefined ? 0 : Math.max(0, Math.min(3, Math.floor(Number(opts.reliefStage) || 0)));
+      reliefTurnStage = opts.reliefTurnStage === undefined ? 0 : Math.max(0, Math.min(3, Math.floor(Number(opts.reliefTurnStage) || 0)));
+      lastRelief = reliefTurnStage > 0;
       if (opts.rng) rng = opts.rng;
       overlay.hidden = true;
       luckyEl.classList.remove('show');
@@ -2039,6 +2499,7 @@
       boardEl.classList.remove('picking');
       renderAll();
       updateScore();
+      refreshLabHud();
     }
   };
 
