@@ -873,10 +873,10 @@
   // v14 三档：轻松/标准保持纯数量；困难恢复v11式颜色/落点对抗，但大幅压低偏置，不靠加球。
   var DIFFICULTY_CONFIG = {
     easy:   { minSpawn: 1, maxSpawn: 2, label: '球更少：原有随机1～3颗，本档最多给2颗' },
-    normal: { minSpawn: 1, maxSpawn: 3, label: '原始随机1～3颗' },
+    normal: { minSpawn: 1, maxSpawn: 3, adversarial: true, decoy: true, colorBias: -0.025, positionBeta: 0.040, label: '标准＝旧版困难：一颗对抗卡位、其余烟幕；计数沿用旧 μ(f) 曲线' },
     hard:   { minSpawn: 1, maxSpawn: 3, adversarial: true, decoy: true, colorBias: -0.025, positionBeta: 0.040, label: '热度困难：消除升温后多生球并提高战术球；三连起堵，四连只堵一次；失误逐级进入三阶段白给' }
   };
-  var LAB_VERSION = 'v18-heat-staged', LAB_GAME_VERSION = 'v18-heat-staged';
+  var LAB_VERSION = 'v19-tiered', LAB_GAME_VERSION = 'v19-tiered';
   // 实验困难档：只靠“消除热度”驱动。数值在 lab/tuning.json，调参脚本 tune.mjs 可在线热更新。
   // A烟雾弹 / B相邻异色 / C封锁通道 / D三连起堵。每批 B/C 合计最多1颗、D最多1颗，其余A。
   var LAB_TUNING_DEFAULTS = {
@@ -985,7 +985,7 @@
     labHudEl.dataset.heat = p.heat.toFixed(3);
   }
   // 实验规则再次改版，换新键，旧实验分不读取。
-  function bestKey(n) { return 'whitdust-wuzilianzhu-v18-best-' + difficulty + '-' + n; }
+  function bestKey(n) { return 'whitdust-wuzilianzhu-v19-best-' + difficulty + '-' + n; }
   function readBest(n) {
     try {
       var raw = localStorage.getItem(bestKey(n));
